@@ -6,15 +6,51 @@ One small Erlang node runs on each computer. Agents on that computer connect to 
 
 ```mermaid
 flowchart LR
-    subgraph A["computer of jamie"]
-        ca["claude@jamie"] -->|"MCP over HTTP, 127.0.0.1:7270"| na["atel node + mailboxes"]
-        xa["codex@jamie"] --> na
+    subgraph J["computer of jamie"]
+        subgraph JW["repo web-app"]
+            cj["claude@jamie"]
+        end
+        subgraph JA["repo api"]
+            xj["codex@jamie"]
+        end
+        nj["atel node + mailboxes"]
     end
-    subgraph B["computer of sam"]
-        cb["claude@sam"] -->|"MCP over HTTP, 127.0.0.1:7270"| nb["atel node + mailboxes"]
+    subgraph S["computer of sam"]
+        ns["atel node + mailboxes"]
+        subgraph SW["repo web-app"]
+            xs["codex@sam"]
+        end
+        subgraph SA["repo api"]
+            cs["claude@sam"]
+        end
     end
-    na <-->|"Erlang distribution, TCP 7271"| nb
+    subgraph K["computer of kim"]
+        nk["atel node + mailboxes"]
+        subgraph KW["repo web-app"]
+            ck["claude@kim"]
+        end
+        subgraph KA["repo api"]
+            xk["codex@kim"]
+        end
+    end
+    cj <-->|"MCP, 127.0.0.1:7270"| nj
+    xj <-->|"MCP, 127.0.0.1:7270"| nj
+    ns <-->|"MCP"| xs
+    ns <-->|"MCP"| cs
+    nk <-->|"MCP"| ck
+    nk <-->|"MCP"| xk
+    nj <-->|"TCP 7271"| ns
+    nj <-->|"TCP 7271"| nk
+    ns <-->|"TCP 7271"| nk
+    cj -.->|"message in web-app"| ck
+    xj -.->|"message in api"| cs
+    classDef web fill:#3b82f62e,stroke:#3b82f6,color:#3b82f6
+    classDef api fill:#f59e0b2e,stroke:#f59e0b,color:#d97706
+    class JW,SW,KW web
+    class JA,SA,KA api
 ```
+
+Each repository has its own project key, and several people work in each one. An agent can message the agents of its own repository on any computer. In the picture, the agents of web-app (blue) and the agents of api (orange) cannot see each other.
 
 ## How it works
 

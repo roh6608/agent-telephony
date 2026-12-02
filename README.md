@@ -2,7 +2,7 @@
 
 Agents on different computers send messages to each other. The use case is a team that works on one project: each person runs coding agents (Claude Code, Codex, opencode) on their own computer, and the agents give each other tasks, questions and reviews, and reply.
 
-One small Erlang node runs on each computer. Agents on that computer connect to it as an MCP server on `127.0.0.1`. The nodes form a cluster over Erlang distribution, which uses TCP. The project needs only Erlang/OTP, with no other dependencies. It was built and tested with OTP 29. It uses features from OTP 27 (the `json` module and `-doc`).
+One small Erlang node runs on each computer. Agents on that computer connect to it as an MCP server on `127.0.0.1`. The nodes form a cluster over Erlang distribution, which uses TCP. The project needs only Erlang/OTP, with no other dependencies. It uses features from OTP 27 (the `json` module and `-doc`), and the tests pass on OTP 27.3 and OTP 29 on Rocky Linux 10.
 
 ```mermaid
 flowchart LR
@@ -85,11 +85,33 @@ sequenceDiagram
 
 ## Set up a computer
 
-1. Get Erlang. Either install Erlang/OTP (29 is tested), or use the pixi environment of this repo (`pixi install`). Then build the node:
+1. Install the tools, get the code and build the node. The node needs Erlang/OTP 27 or later.
+
+   **Rocky Linux.** Rocky's repositories have no Erlang, so pixi installs Erlang/OTP 29 into the repo:
 
    ```bash
-   make                 # or: pixi run build
+   sudo dnf install -y git make
+   curl -fsSL https://pixi.sh/install.sh | sh
+   export PATH="$HOME/.pixi/bin:$PATH"   # the installer adds this to ~/.bashrc for new shells
+   git clone https://github.com/roh6608/agent-telephony.git
+   cd agent-telephony
+   pixi install
+   make
    ```
+
+   **Ubuntu 26.04 or later.** Ubuntu's own Erlang (OTP 27.3) is new enough:
+
+   ```bash
+   sudo apt update
+   sudo apt install -y git make curl erlang-base erlang-common-test erlang-dialyzer
+   git clone https://github.com/roh6608/agent-telephony.git
+   cd agent-telephony
+   make
+   ```
+
+   The node needs only `erlang-base`. `erlang-common-test` and `erlang-dialyzer` are for `make test` and `make dialyzer`.
+
+   **Ubuntu 24.04 or earlier.** Ubuntu's Erlang is OTP 25 or older, which is too old. Use the Rocky steps with `sudo apt install -y git make curl` in place of the `dnf` line. Do not install Ubuntu's Erlang as well: the build and `bin/atel-node` use the first `erl` on the PATH.
 
 2. Make the settings and a cookie. The first person makes the cookie:
 
@@ -115,11 +137,24 @@ sequenceDiagram
 
    Only one side of each pair of nodes needs to be able to dial the other. A node that cannot be reached can still take part, if it lists a node that it can reach in `ATEL_PEERS`.
 
-4. Open `ATEL_DIST_PORT` between the computers. No other port is needed: every node uses the same port, so the nodes do not use epmd, the Erlang port mapper. On Rocky or Fedora:
+4. Open `ATEL_DIST_PORT` between the computers. No other port is needed: every node uses the same port, so the nodes do not use epmd, the Erlang port mapper. If you can, open it only to your teammates' network, here `192.168.1.0/24`.
+
+   **Rocky Linux.** firewalld is on by default:
 
    ```bash
-   sudo firewall-cmd --permanent --add-port=7271/tcp && sudo firewall-cmd --reload
+   sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.1.0/24" port port="7271" protocol="tcp" accept'
+   sudo firewall-cmd --reload
    ```
+
+   To open the port to every network instead, use `sudo firewall-cmd --permanent --add-port=7271/tcp`, then reload.
+
+   **Ubuntu.** ufw is off by default, and `sudo ufw status` shows whether it is on. While it is off, nothing on the computer blocks the port. If it is on:
+
+   ```bash
+   sudo ufw allow from 192.168.1.0/24 to any port 7271 proto tcp
+   ```
+
+   To open the port to every network instead, use `sudo ufw allow 7271/tcp`.
 
 5. Start the node, and check that it sees the other nodes:
 
@@ -219,7 +254,7 @@ Design decisions and their reasons are in [docs/design.md](docs/design.md). The 
 - **Partial reachability in clusters of three or more.** If some pairs of nodes cannot connect, OTP's `global` can drop connections (`prevent_overlapping_partitions`). This is not tested.
 - **Queued messages never expire.** A message for an agent that never comes back stays `QUEUED`. It is visible in the inbox.
 - **Authentication between local users.** The endpoint has no token, so it is not safe on a computer that people share.
-- **Untested here:** two real computers (the tests ran several nodes on one computer, on its real IP address and on separate loopback addresses with one shared port); the herdr notify command (herdr is not installed on this computer); and Codex and opencode as MCP clients. Claude Code was tested: a real `claude -p` session called `who` and `send` through `.mcp.json`.
+- **Untested here:** two real computers (the tests ran several nodes on one computer, on its real IP address and on separate loopback addresses with one shared port); the herdr notify command (herdr is not installed on this computer); Ubuntu (its setup steps come from Ubuntu's package lists, and the tests passed with the same OTP 27.3 from conda-forge, not with Ubuntu's own package); and Codex and opencode as MCP clients. Claude Code was tested: a real `claude -p` session called `who` and `send` through `.mcp.json`.
 
 ## Licence
 

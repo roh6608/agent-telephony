@@ -4,6 +4,7 @@ channels = ["conda-forge"]
 name = "agent-telephony"
 platforms = ["linux-64", "osx-arm64", "osx-64", "linux-aarch64"]
 version = "0.1.0"
+license = "MIT"
 
 [tasks]
 build = "make"

@@ -158,3 +158,7 @@ Design decisions and their reasons are in [docs/design.md](docs/design.md). The 
 - **Cleanup of old messages.** Finished messages stay on disk.
 - **Authentication between local users.** The endpoint has no token, so it is not safe on a computer that people share.
 - **Untested here:** two real computers (the tests ran several nodes on one computer, with its real IP address); the herdr notify command (herdr is not installed on this computer); and Codex and opencode as MCP clients. Claude Code was tested: a real `claude -p` session called `who` and `send` through `.mcp.json`.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,9 @@
+# pixi environments
+.pixi/*
+!.pixi/config.toml
+
+# Build output
+ebin/
+_build/
+erl_crash.dump
+test/*.beam

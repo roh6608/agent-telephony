@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# atel-node - set up, start, stop and check the agent telephony node of this computer.
+#
+# One node runs on each computer. Agents on the computer use its MCP endpoint on 127.0.0.1;
+# the nodes talk to each other over Erlang distribution (TCP), with a shared secret (the cookie).
+#
+# Settings: $XDG_CONFIG_HOME/agent-telephony/node.conf (made by "atel-node init").
+
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/agent-telephony"
+CONF="$CONF_DIR/node.conf"
+COOKIE_FILE="$CONF_DIR/cookie"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-telephony"
+LOG="$STATE_DIR/node.log"
+
+die() { printf 'atel-node: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+Usage:
+  atel-node init      Make node.conf and a new cookie, if they do not exist.
+  atel-node start     Start the node in the background. The log is in ~/.local/state/agent-telephony.
+  atel-node fg        Run the node in the foreground (for systemd or to watch the log).
+  atel-node stop      Stop the node.
+  atel-node status    Show the node, its connections and its local agents.
+EOF
+}
+
+load_conf() {
+  [ -f "$CONF" ] || die "no $CONF. Do: atel-node init"
+  [ -f "$COOKIE_FILE" ] || die "no $COOKIE_FILE. Do: atel-node init"
+  set -a
+  # shellcheck source=/dev/null
+  . "$CONF"
+  set +a
+  ATEL_NODE_NAME="${ATEL_NODE_NAME:-atel}"
+  ATEL_HTTP_PORT="${ATEL_HTTP_PORT:-7270}"
+  ATEL_DIST_PORT="${ATEL_DIST_PORT:-7271}"
+  [ -n "${ATEL_HOST:-}" ] || die "set ATEL_HOST in $CONF"
+  ATEL_COOKIE_FILE="$COOKIE_FILE"
+  export ATEL_HTTP_PORT ATEL_COOKIE_FILE
+}
+
+erl_bin() {
+  if [ -n "${ATEL_ERL:-}" ]; then echo "$ATEL_ERL"
+  elif command -v erl >/dev/null 2>&1; then command -v erl
+  elif [ -x "$ROOT/.pixi/envs/default/bin/erl" ]; then echo "$ROOT/.pixi/envs/default/bin/erl"
+  else die "erl not found. Install Erlang/OTP 27 or later, or set ATEL_ERL"
+  fi
+}
+
+status_json() {
+  curl -fsS --max-time 2 "http://127.0.0.1:$ATEL_HTTP_PORT/status" 2>/dev/null
+}
+
+# The cookie is not in the arguments: the runtime would put it on the command line of the VM,
+# where every user of the computer can read it with ps. The node reads it from its file at boot.
+write_args() {
+  local args="$STATE_DIR/vm.args"
+  [ -f "$ROOT/ebin/telephony.app" ] || die "the node is not built. Do: make -C $ROOT"
+  mkdir -p "$STATE_DIR"
+  chmod 700 "$STATE_DIR"
+  ( umask 077
+    cat >"$args" <<EOF
+-name $ATEL_NODE_NAME@$ATEL_HOST
+-nocookie
+-noinput
+-kernel inet_dist_listen_min $ATEL_DIST_PORT inet_dist_listen_max $ATEL_DIST_PORT
+-kernel net_ticktime 20
++S 4:4 +SDcpu 1:1 +SDio 4 +P 131072 +Q 8192
++sbwt none +sbwtdcpu none +sbwtdio none
+${ATEL_VM_ARGS:-}
+-pa $ROOT/ebin
+-s atel_app boot
+EOF
+  )
+  echo "$args"
+}
+
+cmd_init() {
+  mkdir -p "$CONF_DIR"
+  chmod 700 "$CONF_DIR"
+  if [ -f "$COOKIE_FILE" ]; then
+    echo "atel-node: $COOKIE_FILE exists, not changed"
+  else
+    ( umask 077; od -An -N16 -tx1 /dev/urandom | tr -d ' \n' >"$COOKIE_FILE" )
+    echo "atel-node: made a new cookie in $COOKIE_FILE"
+  fi
+  if [ -f "$CONF" ]; then
+    echo "atel-node: $CONF exists, not changed"
+  else
+    local host
+    host=$( (hostname -I 2>/dev/null || true) | awk '{print $1}')
+    cat >"$CONF" <<EOF
+# Settings of the agent telephony node on this computer.
+
+# Your name. The agents on this computer are <agent>@<owner>, for example claude@$USER.
+ATEL_OWNER=$USER
+
+# The address that teammates reach this computer on. Each node needs a fixed address.
+ATEL_HOST=${host:-$(hostname)}
+
+# Nodes of teammates, for example "atel@192.168.1.21 atel@192.168.1.22". One that is up is enough.
+ATEL_PEERS=""
+
+# MCP endpoint for the agents, on 127.0.0.1 only.
+ATEL_HTTP_PORT=7270
+
+# TCP port between nodes. Open it, and 4369 (epmd), in the firewall.
+ATEL_DIST_PORT=7271
+
+# Command that wakes an agent when a message comes, for example "herdr agent prompt {agent}".
+ATEL_NOTIFY=""
+EOF
+    echo "atel-node: made $CONF. Check ATEL_HOST and set ATEL_PEERS."
+  fi
+  echo "atel-node: every node of the team needs the same cookie. Copy $COOKIE_FILE to your teammates over a safe channel."
+}
+
+cmd_start() {
+  load_conf
+  if status_json >/dev/null; then die "a node is already running on port $ATEL_HTTP_PORT"; fi
+  local erl args
+  erl=$(erl_bin)
+  args=$(write_args)
+  if command -v setsid >/dev/null 2>&1; then
+    setsid -f "$erl" -args_file "$args" >>"$LOG" 2>&1 </dev/null
+  else
+    nohup "$erl" -args_file "$args" >>"$LOG" 2>&1 </dev/null &
+  fi
+  for _ in $(seq 1 50); do
+    if status_json >/dev/null; then
+      echo "atel-node: node $ATEL_NODE_NAME@$ATEL_HOST is up. MCP: http://127.0.0.1:$ATEL_HTTP_PORT/mcp"
+      return 0
+    fi
+    sleep 0.2
+  done
+  die "the node did not start. See $LOG"
+}
+
+cmd_fg() {
+  load_conf
+  local erl args
+  erl=$(erl_bin)
+  args=$(write_args)
+  exec "$erl" -args_file "$args"
+}
+
+cmd_stop() {
+  load_conf
+  local json pid
+  json=$(status_json) || die "no node is running on port $ATEL_HTTP_PORT"
+  pid=$(printf '%s' "$json" | grep -o '"os_pid":[0-9]*' | cut -d: -f2)
+  [ -n "$pid" ] || die "the node did not give its process id"
+  kill "$pid"
+  for _ in $(seq 1 50); do
+    kill -0 "$pid" 2>/dev/null || { echo "atel-node: stopped"; return 0; }
+    sleep 0.2
+  done
+  die "the node (process $pid) did not stop"
+}
+
+cmd_status() {
+  load_conf
+  local json
+  json=$(status_json) || die "no node is running on port $ATEL_HTTP_PORT"
+  if command -v jq >/dev/null 2>&1; then printf '%s\n' "$json" | jq .; else printf '%s\n' "$json"; fi
+}
+
+case "${1:-}" in
+  init) cmd_init ;;
+  start) cmd_start ;;
+  fg) cmd_fg ;;
+  stop) cmd_stop ;;
+  status) cmd_status ;;
+  -h | --help | help | "") usage ;;
+  *) usage >&2; exit 2 ;;
+esac

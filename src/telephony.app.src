@@ -1,0 +1,16 @@
+{application, telephony, [
+    {description, "Agent telephony: messages between coding agents on different computers"},
+    {vsn, "0.1.0"},
+    {registered, [atel_sup, atel_mailbox_sup, atel_cluster, atel_api, atel_pg]},
+    {applications, [kernel, stdlib]},
+    {mod, {atel_app, []}},
+    {env, [
+        %% Messages that an agent has not handled (TODO and unread INFO). More are rejected.
+        {max_pending, 10000},
+        %% Largest message body in bytes.
+        {max_body_bytes, 1048576},
+        %% Time between attempts to reconnect to the configured peers.
+        {reconnect_ms, 5000}
+    ]},
+    {modules, []}
+]}.

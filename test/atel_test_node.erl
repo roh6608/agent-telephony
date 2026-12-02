@@ -21,7 +21,8 @@ start(Name, Dir, Env) ->
     Defaults = #{
         data_dir => filename:join(Dir, atom_to_list(Name)),
         http_port => 0,
-        reconnect_ms => 200
+        reconnect_ms => 200,
+        retry_ms => 200
     },
     ok = peer:call(Peer, application, load, [telephony]),
     maps:foreach(

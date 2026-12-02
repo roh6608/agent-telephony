@@ -3,6 +3,8 @@
 #
 # One node runs on each computer. Agents on the computer use its MCP endpoint on 127.0.0.1;
 # the nodes talk to each other over Erlang distribution (TCP), with a shared secret (the cookie).
+# Every node listens on the same port (ATEL_DIST_PORT) and dials the others on it, so no epmd
+# runs and the firewall needs only that one port.
 #
 # Settings: $XDG_CONFIG_HOME/agent-telephony/node.conf (made by "atel-node init").
 
@@ -67,7 +69,9 @@ write_args() {
 -name $ATEL_NODE_NAME@$ATEL_HOST
 -nocookie
 -noinput
--kernel inet_dist_listen_min $ATEL_DIST_PORT inet_dist_listen_max $ATEL_DIST_PORT
+-start_epmd false
+-erl_epmd_port $ATEL_DIST_PORT
+$(listen_interface)
 -kernel net_ticktime 20
 +S 4:4 +SDcpu 1:1 +SDio 4 +P 131072 +Q 8192
 +sbwt none +sbwtdcpu none +sbwtdio none
@@ -77,6 +81,14 @@ ${ATEL_VM_ARGS:-}
 EOF
   )
   echo "$args"
+}
+
+# If ATEL_HOST is an IPv4 address, for example an address on a VPN, the node listens on that
+# address only, so the port is not open on the computer's other networks.
+listen_interface() {
+  if [[ "$ATEL_HOST" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+    echo "-kernel inet_dist_use_interface {${BASH_REMATCH[1]},${BASH_REMATCH[2]},${BASH_REMATCH[3]},${BASH_REMATCH[4]}}"
+  fi
 }
 
 cmd_init() {
@@ -99,7 +111,8 @@ cmd_init() {
 # Your name. The agents on this computer are <agent>@<owner>, for example claude@$USER.
 ATEL_OWNER=$USER
 
-# The address that teammates reach this computer on. Each node needs a fixed address.
+# The address that teammates reach this computer on, for example its address on a VPN. Each
+# node needs a fixed address. An IP address also limits the node to that network.
 ATEL_HOST=${host:-$(hostname)}
 
 # Nodes of teammates, for example "atel@192.168.1.21 atel@192.168.1.22". One that is up is enough.
@@ -108,7 +121,8 @@ ATEL_PEERS=""
 # MCP endpoint for the agents, on 127.0.0.1 only.
 ATEL_HTTP_PORT=7270
 
-# TCP port between nodes. Open it, and 4369 (epmd), in the firewall.
+# TCP port between nodes. Every node of the team must use the same port. Open it in the
+# firewall. No other port is needed.
 ATEL_DIST_PORT=7271
 
 # Command that wakes an agent when a message comes, for example "herdr agent prompt {agent}".

@@ -163,13 +163,19 @@ call_tool(<<"send">>, Args, Ctx) ->
     as_agent(Ctx, fun(Project, Agent) ->
         Type = maps:get(<<"type">>, Args, <<"task">>),
         case atel_agent:send(Project, Agent, arg(<<"to">>, Args), Type, arg(<<"body">>, Args)) of
-            {ok, #{id := Id, to := To, reply_needed := true}} ->
+            {ok, #{id := Id, to := To, reply_needed := true}, delivered} ->
                 ok_text(
                     "Sent ~ts to ~ts (type ~ts). The reply will come to you. Continue your work; do not wait for it.",
                     [Id, To, Type]
                 );
-            {ok, #{id := Id, to := To}} ->
+            {ok, #{id := Id, to := To}, delivered} ->
                 ok_text("Sent ~ts to ~ts (type info). No reply will come.", [Id, To]);
+            {ok, #{id := Id, to := To}, queued} ->
+                ok_text(
+                    "Queued ~ts for ~ts (type ~ts): it is offline, or an earlier message to it still waits. "
+                    "It is delivered when ~ts is back. Continue your work; do not wait for it.",
+                    [Id, To, Type, To]
+                );
             {error, Reason} ->
                 error_text_result(Reason)
         end
@@ -178,8 +184,15 @@ call_tool(<<"reply">>, Args, Ctx) ->
     as_agent(Ctx, fun(Project, Agent) ->
         Status = maps:get(<<"status">>, Args, <<"ok">>),
         case atel_agent:reply(Project, Agent, arg(<<"id">>, Args), Status, arg(<<"body">>, Args)) of
-            {ok, #{id := Id, to := To}} -> ok_text("Sent the reply to ~ts to ~ts, status ~ts.", [Id, To, Status]);
-            {error, Reason} -> error_text_result(Reason)
+            {ok, #{id := Id, to := To}, delivered} ->
+                ok_text("Sent the reply to ~ts to ~ts, status ~ts.", [Id, To, Status]);
+            {ok, #{id := Id, to := To}, queued} ->
+                ok_text(
+                    "Queued the reply to ~ts for ~ts, status ~ts: it is offline. It is delivered when ~ts is back.",
+                    [Id, To, Status, To]
+                );
+            {error, Reason} ->
+                error_text_result(Reason)
         end
     end);
 call_tool(<<"inbox">>, _Args, Ctx) ->
@@ -235,21 +248,30 @@ session_note(_Ctx) ->
 
 arg(Key, Args) -> maps:get(Key, Args, undefined).
 
-inbox_line(#{kind := Kind, id := Id, type := Type, from := From, to := To, created := Created, reply := Reply}) ->
-    Who =
-        case Kind of
-            K when K =:= todo; K =:= info -> [<<"from ">>, From];
-            _ -> [<<"to ">>, To]
+inbox_line(Item = #{kind := Kind, role := Role, id := Id, type := Type, from := From, to := To, created := Created}) ->
+    What =
+        case Role of
+            in when Kind =:= queued; Kind =:= failed -> [<<"your reply to ">>, Type, <<"  to ">>, From];
+            in -> [Type, <<"  from ">>, From];
+            out -> [Type, <<"  to ">>, To]
         end,
     Status =
-        case Reply of
-            none -> <<>>;
-            _ -> [<<"  status ">>, Reply]
+        case Item of
+            #{reply := Reply} when Reply =/= none -> [<<"  status ">>, Reply];
+            _ -> <<>>
         end,
-    [string:uppercase(atom_to_binary(Kind)), <<"  ">>, Id, <<"  ">>, Type, <<"  ">>, Who, <<"  ">>, Created, Status].
+    Failed =
+        case Item of
+            #{failed := Reason} when Reason =/= undefined -> [<<"  reason ">>, Reason];
+            _ -> <<>>
+        end,
+    [string:uppercase(atom_to_binary(Kind)), <<"  ">>, Id, <<"  ">>, What, <<"  ">>, Created, Status, Failed].
 
 who_line(#{agent := Agent, project := Project, unreachable := true}, _Identity) ->
     [Agent, <<"  project ">>, Project, <<"  (node does not answer)">>];
+who_line(#{agent := Agent, project := Project, node := Node, offline := true, last_seen := LastSeen}, _Identity) ->
+    Seen = calendar:system_time_to_rfc3339(LastSeen, [{offset, "Z"}]),
+    io_lib:format("~ts  project ~ts  node ~ts  offline, last live ~ts (messages to it are queued)", [Agent, Project, Node, Seen]);
 who_line(Info = #{agent := Agent, project := Project, node := Node, idle_s := Idle}, Identity) ->
     You =
         case Identity of
@@ -257,9 +279,9 @@ who_line(Info = #{agent := Agent, project := Project, node := Node, idle_s := Id
             _ -> <<>>
         end,
     io_lib:format(
-        "~ts  project ~ts  node ~ts  todo ~b  info ~b  wait ~b  reply ~b  idle ~bs~ts",
+        "~ts  project ~ts  node ~ts  todo ~b  info ~b  wait ~b  reply ~b  queued ~b  idle ~bs~ts",
         [Agent, Project, Node, maps:get(todo, Info), maps:get(info, Info), maps:get(wait, Info),
-            maps:get(reply, Info), Idle, You]
+            maps:get(reply, Info), maps:get(queued, Info, 0), Idle, You]
     ).
 
 ok_text(Format, Args) -> ok_result(io_lib:format(Format, Args)).
@@ -275,6 +297,8 @@ tool_result(Text, IsError) ->
 
 error_text(not_live) ->
     <<"The receiver is not live. Use the who tool to see the live agents. Do not send the message again until it is live.">>;
+error_text(unknown_agent) ->
+    <<"No agent with that address has been seen in the cluster. Use the who tool to see the agents and their addresses.">>;
 error_text({name_taken, Node}) ->
     iolist_to_binary(io_lib:format("That name is in use on node ~ts. Choose a different name.", [Node]));
 error_text(mailbox_full) ->
@@ -338,13 +362,15 @@ instructions(Identity) ->
         "reply needed), review (examine work and give findings; do not change files; reply needed), "
         "info (no reply).\n"
         "Messages are asynchronous. After you send, continue your work. Do not wait or poll for the reply: "
-        "it comes to you as a prompt, or you see it in the inbox tool.\n"
+        "it comes to you as a prompt, or you see it in the inbox tool. If the receiver is offline, the message "
+        "is queued and is delivered when its computer is back; do not send it again.\n"
         "The receiver is on a different computer. It cannot read your files or your conversation. Put "
         "everything it needs in the body, or push your work to a git branch and give the branch name.\n"
         "When a request comes, read it with the show tool, do it, then answer with the reply tool and its "
         "id. Status: ok (done), partial (part done; say which part), error (cannot do it; say why). "
         "Write one reply for each request.\n"
-        "Before you stop a task, use the inbox tool. TODO items are requests that you must reply to."
+        "Before you stop a task, use the inbox tool. TODO items are requests that you must reply to. "
+        "QUEUED items wait for delivery. FAILED items could not be delivered: read them with show and tell the user."
     ]).
 
 tools() ->
@@ -393,19 +419,20 @@ tools() ->
         tool(
             <<"inbox">>,
             <<"List your messages that are not finished: TODO (requests you must reply to), INFO (unread info), "
-              "REPLY (unread replies to your requests) and WAIT (your requests with no reply yet).">>,
+              "REPLY (unread replies to your requests), WAIT (your requests with no reply yet), QUEUED (your "
+              "messages that wait for an offline receiver) and FAILED (your messages that could not be delivered).">>,
             #{},
             []
         ),
         tool(
             <<"show">>,
-            <<"Show the full text of a message and its reply. Reading an INFO message or a reply finishes it.">>,
+            <<"Show the full text of a message and its reply. Reading an INFO message, a reply or a failure finishes it.">>,
             #{id => string_prop(<<"Id of the message.">>)},
             [<<"id">>]
         ),
         tool(
             <<"who">>,
-            <<"List the live agents of your project on every connected computer.">>,
+            <<"List the agents of your project: the live ones on every connected computer, then the known ones that are offline.">>,
             #{all => #{type => <<"boolean">>, default => false, description => <<"List the agents of every project.">>}},
             []
         )

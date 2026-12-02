@@ -19,7 +19,9 @@ These tests do not check host names, firewalls or a real network between compute
     notify_command_runs/1,
     mcp_protocol_and_guards/1,
     cookie_comes_from_a_private_file/1,
-    reply_retry_after_lost_ack/1
+    reply_retry_after_lost_ack/1,
+    store_and_forward_both_ways/1,
+    cleanup_deletes_old_finished_messages/1
 ]).
 
 all() ->
@@ -33,7 +35,9 @@ all() ->
         notify_command_runs,
         mcp_protocol_and_guards,
         cookie_comes_from_a_private_file,
-        reply_retry_after_lost_ack
+        reply_retry_after_lost_ack,
+        store_and_forward_both_ways,
+        cleanup_deletes_old_finished_messages
     ].
 
 %% Each case gets its own folder, so no mail is left over from a different case.
@@ -47,7 +51,7 @@ init_per_testcase(Case, Config) ->
 store_header_survives_any_body(_Config) ->
     Body = <<"line one\n---\nid: forged\n---\n\nend">>,
     Msg = atel_msg:new_request(<<"demo">>, <<"claude@jamie">>, <<"codex@sam">>, <<"task">>, Body),
-    {ok, Header} = atel_store:parse_header(iolist_to_binary(atel_store:encode_request(Msg))),
+    {ok, Header, Body} = atel_store:parse(iolist_to_binary(atel_store:encode_request(Msg))),
     ?assertEqual(maps:get(id, Msg), maps:get(<<"id">>, Header)),
     ?assertEqual(<<"codex@sam">>, maps:get(<<"to">>, Header)),
     ?assertEqual(<<"yes">>, maps:get(<<"reply_needed">>, Header)),
@@ -110,7 +114,7 @@ addresses_and_names(Config) ->
         {error, <<"That name is in use on node jamie@127.0.0.1.", _/binary>>},
         atel_test_node:call_tool(S2, <<>>, <<"register">>, #{project => <<"demo">>, name => <<"claude">>})
     ),
-    ?assertMatch({error, <<"The receiver is not live.", _/binary>>}, call(S1, Claude, <<"send">>, send_to(<<"nobody">>))),
+    ?assertMatch({error, <<"No agent with that address", _/binary>>}, call(S1, Claude, <<"send">>, send_to(<<"nobody">>))),
     ?assertMatch({error, <<"You cannot send", _/binary>>}, call(S1, Claude, <<"send">>, send_to(<<"claude">>))),
     ?assertMatch({error, <<"A name is", _/binary>>}, call(S1, Claude, <<"send">>, send_to(<<"../x">>))),
     %% A short name means an agent on this computer.
@@ -118,7 +122,7 @@ addresses_and_names(Config) ->
     {ok, Sent} = call(S1, Claude, <<"send">>, send_to(<<"codex">>)),
     ?assertMatch({match, _}, re:run(Sent, <<"to codex@jamie ">>)),
     %% An agent of a different project is not visible.
-    ?assertMatch({error, <<"The receiver is not live.", _/binary>>},
+    ?assertMatch({error, <<"No agent with that address", _/binary>>},
         atel_test_node:call_tool(S1, <<"?project=other&agent=claude">>, <<"send">>, send_to(<<"codex">>))).
 
 reconnects_after_a_drop(Config) ->
@@ -135,12 +139,12 @@ reconnects_after_a_drop(Config) ->
     true = peer:call(P2, erlang, disconnect_node, [N1]),
     ok = atel_test_node:wait_until(fun() -> lists:member(N2, peer:call(P1, erlang, nodes, [])) end, 5000),
     ok = atel_test_node:wait_until(fun() -> who_lists(S1, Claude, <<"codex@sam">>) end, 5000),
-    {ok, _} = call(S1, Claude, <<"send">>, send_to(<<"codex@sam">>)),
+    {ok, <<"Sent ", _/binary>>} = call(S1, Claude, <<"send">>, send_to(<<"codex@sam">>)),
 
-    %% When the node of sam stops, its agents are not live.
+    %% When the node of sam stops, its agents are offline, and messages to them are queued.
     ok = atel_test_node:stop(P2),
     ok = atel_test_node:wait_until(fun() -> not who_lists(S1, Claude, <<"codex@sam">>) end, 5000),
-    ?assertMatch({error, <<"The receiver is not live.", _/binary>>}, call(S1, Claude, <<"send">>, send_to(<<"codex@sam">>))).
+    ?assertMatch({ok, <<"Queued ", _/binary>>}, call(S1, Claude, <<"send">>, send_to(<<"codex@sam">>))).
 
 full_mailbox_rejects(Config) ->
     {_P1, _N1, Port1} = atel_test_node:start(jamie, ?config(case_dir, Config), #{owner => "jamie", max_pending => 2}),
@@ -270,6 +274,74 @@ reply_retry_after_lost_ack(Config) ->
     ?assertEqual({ok, <<"Your inbox is empty.">>}, atel_test_node:call_tool(S1, Codex, <<"inbox">>, #{})),
     ?assertEqual({ok, <<"Your inbox is empty.">>}, call(S1, Claude, <<"inbox">>, #{})).
 
+%% Each computer is switched off in turn. Messages wait at the sender's node, the receiver's node
+%% starts its agents' mailboxes at boot, and the waiting messages are delivered with no tool call.
+store_and_forward_both_ways(Config) ->
+    Dir = ?config(case_dir, Config),
+    {P2, N2, Port2} = atel_test_node:start(sam, Dir, #{owner => "sam"}),
+    {P1, _N1, Port1} = atel_test_node:start(jamie, Dir, #{owner => "jamie", peers => atom_to_list(N2)}),
+    S1 = atel_test_node:connect(Port1),
+    S2 = atel_test_node:connect(Port2),
+    Codex = <<"?project=demo&agent=codex">>,
+    {ok, _} = atel_test_node:call_tool(S2, Codex, <<"inbox">>, #{}),
+    Claude = atel_test_node:initialize(S1, <<"?project=demo&agent=claude">>),
+    ok = atel_test_node:wait_until(fun() -> who_lists(S1, Claude, <<"codex@sam">>) end, 5000),
+
+    ok = atel_test_node:stop(P2),
+    ok = atel_test_node:wait_until(fun() -> not who_lists(S1, Claude, <<"codex@sam">>) end, 5000),
+    {ok, Queued1} = call(S1, Claude, <<"send">>, #{to => <<"codex@sam">>, type => <<"task">>, body => <<"first">>}),
+    {ok, Queued2} = call(S1, Claude, <<"send">>, #{to => <<"codex@sam">>, type => <<"info">>, body => <<"second">>}),
+    ?assertMatch(<<"Queued ", _/binary>>, Queued1),
+    ?assertMatch(<<"Queued ", _/binary>>, Queued2),
+    {Id1, Id2} = {message_id(Queued1), message_id(Queued2)},
+    ?assert(inbox_has(S1, <<"?project=demo&agent=claude">>, <<"^QUEUED  ", Id1/binary, "  task  to codex@sam">>)),
+    ?assertMatch({error, <<"No agent with that address", _/binary>>}, call(S1, Claude, <<"send">>, send_to(<<"nobody@sam">>))),
+
+    {_P2b, _, Port2b} = atel_test_node:start(sam, Dir, #{owner => "sam"}),
+    CodexFolder = filename:join([Dir, "sam", "mail", "demo", "codex@sam"]),
+    ok = atel_test_node:wait_until(
+        fun() -> filelib:is_regular(filename:join([CodexFolder, Id1, "request.md"])) andalso
+                 filelib:is_regular(filename:join([CodexFolder, Id2, "request.md"])) end,
+        10000
+    ),
+    S2b = atel_test_node:connect(Port2b),
+    ?assert(inbox_has(S2b, Codex, <<"^TODO  ", Id1/binary, "  task  from claude@jamie">>)),
+    ?assert(inbox_has(S2b, Codex, <<"^INFO  ", Id2/binary>>)),
+    ok = atel_test_node:wait_until(fun() -> inbox_has(S1, <<"?project=demo&agent=claude">>, <<"^WAIT  ", Id1/binary>>) end, 5000),
+
+    ok = atel_test_node:stop(P1),
+    {ok, ReplyText} = atel_test_node:call_tool(S2b, Codex, <<"reply">>, #{id => Id1, body => <<"done">>}),
+    ?assertMatch(<<"Queued the reply", _/binary>>, ReplyText),
+    ?assert(inbox_has(S2b, Codex, <<"^QUEUED  ", Id1/binary, "  your reply to task  to claude@jamie">>)),
+
+    {_P1b, _, Port1b} = atel_test_node:start(jamie, Dir, #{owner => "jamie", peers => atom_to_list(N2)}),
+    ClaudeFolder = filename:join([Dir, "jamie", "mail", "demo", "claude@jamie"]),
+    ok = atel_test_node:wait_until(fun() -> filelib:is_regular(filename:join([ClaudeFolder, Id1, "reply.md"])) end, 10000),
+    S1b = atel_test_node:connect(Port1b),
+    ?assert(inbox_has(S1b, <<"?project=demo&agent=claude">>, <<"^REPLY  ", Id1/binary, ".*status ok">>)),
+    ok = atel_test_node:wait_until(fun() -> not inbox_has(S2b, Codex, <<"^QUEUED">>) end, 5000).
+
+%% Finished messages older than the retention time are deleted; open ones are kept. An agent with
+%% nothing left, idle longer than the retention time, is retired.
+cleanup_deletes_old_finished_messages(Config) ->
+    Dir = ?config(case_dir, Config),
+    {_P1, _N1, Port1} = atel_test_node:start(jamie, Dir, #{owner => "jamie", retention_s => 1, cleanup_ms => 300}),
+    S1 = atel_test_node:connect(Port1),
+    Codex = <<"?project=demo&agent=codex">>,
+    {ok, _} = atel_test_node:call_tool(S1, Codex, <<"inbox">>, #{}),
+    Claude = atel_test_node:initialize(S1, <<"?project=demo&agent=claude">>),
+    {ok, Sent1} = call(S1, Claude, <<"send">>, (send_to(<<"codex">>))#{type => <<"info">>}),
+    {ok, Sent2} = call(S1, Claude, <<"send">>, send_to(<<"codex">>)),
+    {Finished, Open} = {message_id(Sent1), message_id(Sent2)},
+    {ok, _} = atel_test_node:call_tool(S1, Codex, <<"show">>, #{id => Finished}),
+    {ok, _} = atel_test_node:call_tool(S1, <<"?project=demo&agent=idle">>, <<"inbox">>, #{}),
+
+    Mail = filename:join([Dir, "jamie", "mail", "demo"]),
+    ok = atel_test_node:wait_until(fun() -> not filelib:is_dir(filename:join([Mail, "codex@jamie", Finished])) end, 6000),
+    ok = atel_test_node:wait_until(fun() -> not filelib:is_dir(filename:join(Mail, "idle@jamie")) end, 6000),
+    ?assert(filelib:is_regular(filename:join([Mail, "codex@jamie", Open, "request.md"]))),
+    ?assert(inbox_has(S1, Codex, <<"^TODO  ", Open/binary>>)).
+
 call(Socket, Session, Tool, Args) -> atel_test_node:call_tool(Socket, session, Session, Tool, Args).
 
 send_to(To) -> #{to => To, type => <<"task">>, body => <<"Do the thing.">>}.
@@ -277,9 +349,17 @@ send_to(To) -> #{to => To, type => <<"task">>, body => <<"Do the thing.">>}.
 reply_again(Socket, Session, Id) -> call(Socket, Session, <<"reply">>, #{id => Id, body => <<"again">>}).
 
 message_id(SentText) ->
-    {match, [Id]} = re:run(SentText, <<"^Sent ([0-9]{8}-[0-9]{6}-[0-9a-f]{12}) ">>, [{capture, all_but_first, binary}]),
+    {match, [Id]} = re:run(SentText, <<"^(?:Sent|Queued) ([0-9]{8}-[0-9]{6}-[0-9a-f]{12}) ">>, [{capture, all_but_first, binary}]),
     Id.
 
+%% True if 'who' shows 'Agent' as live (an offline agent is listed too, but marked offline).
 who_lists(Socket, Session, Agent) ->
     {ok, Text} = call(Socket, Session, <<"who">>, #{}),
-    binary:match(Text, Agent) =/= nomatch.
+    lists:any(
+        fun(Line) -> binary:match(Line, Agent) =/= nomatch andalso binary:match(Line, <<"offline">>) =:= nomatch end,
+        binary:split(Text, <<"\n">>, [global])
+    ).
+
+inbox_has(Socket, Query, Pattern) ->
+    {ok, Text} = atel_test_node:call_tool(Socket, Query, <<"inbox">>, #{}),
+    re:run(Text, Pattern, [multiline]) =/= nomatch.

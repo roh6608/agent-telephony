@@ -4,7 +4,7 @@ These decisions shaped the wire protocol and the code. The repo has no decision 
 
 ## 1. Erlang distribution between nodes
 
-**Decision.** The nodes talk over Erlang distribution: TCP, a shared cookie, and a fixed port (`inet_dist_listen_min/max`) plus epmd on 4369. `pg` holds a group for each agent, `{agent, Project, Name}`, so each node knows where every mailbox is.
+**Decision.** The nodes talk over Erlang distribution: TCP and a shared cookie. Every node listens on the same port (`-erl_epmd_port`, default 7271) and dials the others on it, so no epmd runs and a firewall needs only that one port. If `ATEL_HOST` is an IP address, the node listens on that address only (`inet_dist_use_interface`). `pg` holds a group for each agent, `{agent, Project, Name}`, so each node knows where every mailbox is.
 
 **Reason.** The network is trusted, and distribution gives ordered delivery, monitors, membership and node-down detection without new code. Both nodes and the clients ran on one computer, and the HTTP path and the node-to-node path measured the same (about 10,000 to 12,000 messages a second), so distribution is not the bottleneck there. Over a real network that is untested.
 
@@ -32,11 +32,11 @@ These decisions shaped the wire protocol and the code. The repo has no decision 
 - Names that are unique across the cluster, with no owner: they collide.
 - A project key from the git remote: the MCP server cannot see the agent's working folder.
 
-## 4. A send succeeds only when the receiver has the message on disk
+## 4. A message is delivered only when the receiver has it on disk
 
 **Decision.**
 - `send` is a synchronous call to the receiver's mailbox, wherever it is. The mailbox writes the message (temporary file, then rename, no fsync) before it acknowledges.
-- A receiver that is not live is an error, and nothing is stored.
+- A receiver that is offline gets the message later (see decision 9).
 - A full mailbox (`max_pending`, 10,000 unhandled messages) rejects the message.
 - A request that needs a reply is copied to the sender's mailbox first, so its reply always has a place to land. The copy is removed only when the request certainly did not arrive. When the connection drops during the call, the outcome is unknown, so the copy stays.
 - If the acknowledgement of a reply is lost, a retry of the reply finishes the request, because only the receiver can reply to it.
@@ -45,7 +45,6 @@ These decisions shaped the wire protocol and the code. The repo has no decision 
 
 **Alternatives.**
 - Fire and forget: messages can be lost silently.
-- Store and forward to offline agents: a later feature.
 
 ## 5. One folder per message, as herd does
 
@@ -86,3 +85,30 @@ Idle CPU is about 0%. Twice the schedulers gave only about 10% more throughput, 
 **Decision.** The node does not open an MCP event stream. On a new message, the mailbox runs `ATEL_NOTIFY` (for example `herdr agent prompt {agent}`). The command runs with no shell, and the message line is its last argument. One command runs at a time, and a burst of messages becomes one summary line.
 
 **Reason.** MCP clients do not turn server notifications into prompts. The command comes from `node.conf` and never from a message or a model, so a peer can choose only the text of the line.
+
+## 9. Store and forward at the sender's node
+
+**Decision.**
+- When the receiver of a message is offline, the message waits in the sender's mailbox, with a `.queued` marker. The mailbox tries again every `retry_ms` (5 s) and delivers it when the receiver's mailbox is back. A reply to a sender that is offline waits in the same way, at the replier's node.
+- **Order.** A later message to the same agent waits behind an earlier one, so the order stays.
+- **Duplicates.** A repeat of a message that arrived earlier is recognised (`duplicate_id`, `already_replied`) and counts as delivered, so a lost acknowledgement never makes a second copy.
+- **Known agents only.** A message is queued only for an agent that the cluster has seen. `atel_directory` watches the pg scope and saves the agents it sees, so a node remembers agents whose computer is off.
+- **Mailboxes at boot.** Each node starts the mailboxes of its agents at boot, so queued messages land before the agent makes a tool call.
+
+**Reason.** Laptops are off for long periods, and a message for an agent on one should not fail or depend on the sender trying again. Only the sender's node can hold the message while the receiver's computer is off. Checking the directory keeps a wrong address from waiting forever.
+
+**Alternatives.**
+- A relay node that is always on: one more thing to run, and it holds everyone's messages.
+- Queue every message to any address: a typo would wait forever.
+
+## 10. Cleanup by age
+
+**Decision.**
+- Every `cleanup_ms` (1 hour), each mailbox deletes its finished messages whose `.done` is older than `ATEL_RETENTION_DAYS` (default 30).
+- Open messages (`TODO`, `WAIT`, `QUEUED`, `FAILED`) are never deleted.
+- An agent with no messages left, which has been idle for the retention time, is retired: its folder goes, and the node no longer starts it at boot.
+- The directory forgets an agent that has not been live for the retention time.
+- `ATEL_RETENTION_DAYS=0` keeps everything.
+
+**Reason.** One folder for each message grows without limit. Age is the simplest rule, and an agent can still read a finished message for a month.
+

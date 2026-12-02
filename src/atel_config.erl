@@ -5,6 +5,7 @@ Settings of the node. Each setting comes from the application environment if it 
 """.
 
 -export([data_dir/0, http_port/0, owner/0, peers/0, notify/0, max_pending/0, max_body_bytes/0, reconnect_ms/0]).
+-export([retention_s/0, cleanup_ms/0, retry_ms/0]).
 
 -doc "Folder that holds the mail of the local agents and the list of peers.".
 -spec data_dir() -> binary().
@@ -45,6 +46,31 @@ max_pending() -> application:get_env(telephony, max_pending, 10000).
 -doc "Largest message body in bytes.".
 -spec max_body_bytes() -> pos_integer().
 max_body_bytes() -> application:get_env(telephony, max_body_bytes, 1048576).
+
+-doc """
+How long a finished message, and a known agent that is no longer live, are kept, in seconds.
+From 'retention_s' in the application environment, else ATEL_RETENTION_DAYS, else 30 days.
+0 keeps everything.
+""".
+-spec retention_s() -> non_neg_integer().
+retention_s() ->
+    case application:get_env(telephony, retention_s) of
+        {ok, Seconds} ->
+            Seconds;
+        undefined ->
+            case os:getenv("ATEL_RETENTION_DAYS") of
+                Days when is_list(Days), Days =/= "" -> list_to_integer(Days) * 86400;
+                _ -> 30 * 86400
+            end
+    end.
+
+-doc "Time between two cleanups of old messages and stale directory entries.".
+-spec cleanup_ms() -> pos_integer().
+cleanup_ms() -> application:get_env(telephony, cleanup_ms, 3600000).
+
+-doc "Time between attempts to deliver queued messages.".
+-spec retry_ms() -> pos_integer().
+retry_ms() -> application:get_env(telephony, retry_ms, 5000).
 
 -doc "Time between attempts to reconnect to the configured peers.".
 -spec reconnect_ms() -> pos_integer().

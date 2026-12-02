@@ -88,7 +88,7 @@ direct_run(PeerA, Senders, Receivers) ->
         [
             timed(fun() ->
                 To = lists:nth(1 + I rem length(ReceiverNames), ReceiverNames),
-                {ok, _} = atel_agent:send(<<"bench">>, From, To, <<"info">>, Body)
+                {ok, _, delivered} = atel_agent:send(<<"bench">>, From, To, <<"info">>, Body)
             end)
          || I <- lists:seq(1, PerSender)
         ]
